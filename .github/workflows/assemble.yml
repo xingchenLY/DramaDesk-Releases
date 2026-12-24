@@ -1,0 +1,121 @@
+name: Assemble verified installer
+run-name: Assemble draft ${{ inputs.draft_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      draft_id:
+        required: true
+        type: string
+      sha256:
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: assemble-${{ inputs.draft_id }}
+  cancel-in-progress: false
+jobs:
+  assemble:
+    if: github.repository == 'xingchenLY/DramaDesk-Releases' && github.actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Rebuild from stable release and verify before attaching
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ inputs.draft_id }}
+          EXPECTED: ${{ inputs.sha256 }}
+        shell: python
+        run: |
+          import hashlib, json, struct
+          from pathlib import Path
+
+          def transfer(src, out, length):
+              while length:
+                  buf = src.read(min(1 << 20, length))
+                  if not buf:
+                      raise ValueError('Incomplete delta or base')
+                  out.write(buf)
+                  length -= len(buf)
+
+
+          def restore(base, patch, output, size, sha):
+              with patch.open('rb') as data, base.open('rb') as src, output.open('xb') as out:
+                  header, = struct.unpack('<I', data.read(4))
+                  if not 0 < header <= 1_000_000 or not 0 < size < 2**31:
+                      raise ValueError('Invalid patch header')
+                  for start, length in json.loads(data.read(header)):
+                      if type(length) is not int or not 0 <= length <= size - out.tell():
+                          raise ValueError('Invalid block length')
+                      if start is None:
+                          transfer(data, out, length)
+                      else:
+                          if type(start) is not int or not 0 <= start <= base.stat().st_size - length:
+                              raise ValueError('Invalid block range')
+                          src.seek(start)
+                          transfer(src, out, length)
+                  if data.read(1) or out.tell() != size:
+                      raise ValueError('Invalid patch length')
+              with output.open('rb') as src:
+                  if hashlib.file_digest(src, 'sha256').hexdigest() != sha:
+                      raise ValueError('Restored installer does not match local build')
+
+          import os, re, subprocess
+
+          repo = 'xingchenLY/DramaDesk-Releases'
+          def gh(*args, **kw):
+              return subprocess.run(['gh', *args], check=True, **kw)
+
+          def release(identifier):
+              return json.loads(gh('api', f'repos/{repo}/releases/{identifier}', stdout=subprocess.PIPE).stdout)
+
+          def asset(info, name):
+              found, = [a for a in info['assets'] if a['name'] == name and a['state'] == 'uploaded']
+              return found
+
+          def receive(info, name, dest):
+              item = asset(info, name)
+              with dest.open('xb') as out:
+                  gh('api', f"repos/{repo}/releases/assets/{int(item['id'])}", '-H',
+                     'Accept: application/octet-stream', stdout=out)
+              with dest.open('rb') as f:
+                  if 'sha256:' + hashlib.file_digest(f, 'sha256').hexdigest() != item['digest']:
+                      raise ValueError('Asset mismatch')
+
+          draft_id = int(os.environ['DRAFT_ID'])
+          expected = os.environ['EXPECTED']
+          if not re.fullmatch('[0-9a-f]{64}', expected):
+              raise ValueError('Invalid checksum')
+          draft = release(draft_id)
+          base = release('latest')
+          tag = draft['tag_name']
+          pattern = r'v\d{1,5}\.\d{1,5}\.\d{1,2}'
+          if not draft['draft'] or not re.fullmatch(pattern + r'(?:-verify-[0-9a-f]{12})?', tag):
+              raise ValueError('Only unpublished installer drafts are supported')
+          if not re.fullmatch(pattern, base['tag_name']) or base['draft'] or base['prerelease']:
+              raise ValueError('Missing stable base')
+          version = tag.split('-')[0][1:]
+          name = 'DramaDesk-' + version + '.exe'
+          receive(draft, 'version.txt', Path('version.txt'))
+          ver, length, digest, signature = Path('version.txt').read_text('ascii').split('|')
+          if ver != version or digest != expected or not signature:
+              raise ValueError('Unexpected release manifest')
+          receive(draft, 'upload.ddp', Path('blocks'))
+          receive(base, 'DramaDesk-' + base['tag_name'][1:] + '.exe', Path('base'))
+          restore(Path('base'), Path('blocks'), Path(name), int(length), expected)
+          current = release(draft_id)
+          if not current['draft'] or current['tag_name'] != tag or any(a['name']==name for a in current['assets']):
+              raise ValueError('Draft changed; no overwrite')
+          # Attach to this draft ID only. Never publish, delete assets or write to a branch.
+          import http.client
+          connection = http.client.HTTPSConnection('uploads.github.com', timeout=240)
+          with Path(name).open('rb') as binary:
+              connection.request('POST', f'/repos/{repo}/releases/{draft_id}/assets?name={name}', binary, {
+                  'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'User-Agent': 'DramaDesk-Release',
+                  'Content-Length': length, 'Content-Type': 'application/octet-stream'})
+              if connection.getresponse().status != 201:
+                  raise ValueError('Attachment upload failed')
+          connection.close()
+          if asset(release(draft_id), name)['digest'] != 'sha256:' + expected:
+              raise ValueError('Upload mismatch')
+          print('Verified complete installer on draft', draft_id)
