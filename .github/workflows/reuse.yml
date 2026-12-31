@@ -1,0 +1,97 @@
+name: Copy verified release resources
+run-name: Reuse draft ${{ inputs.draft_id }}
+on:
+  workflow_dispatch:
+    inputs:
+      draft_id:
+        required: true
+        type: string
+      base_id:
+        required: true
+        type: string
+      assets:
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: assemble-${{ inputs.draft_id }}
+  cancel-in-progress: false
+jobs:
+  reuse:
+    if: github.repository == 'xingchenLY/DramaDesk-Releases' && github.actor == github.repository_owner && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Copy only byte-identical resources to a newer draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ inputs.draft_id }}
+          BASE: ${{ inputs.base_id }}
+          RESOURCES: ${{ inputs.assets }}
+        shell: python
+        run: |
+          import hashlib, http.client, json, os, re, subprocess
+          from pathlib import Path
+
+          repo = 'xingchenLY/DramaDesk-Releases'
+          def release(key):
+              return json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/releases/{key}']))
+
+          def version(row):
+              if not re.fullmatch(r'v\d{1,5}\.\d{1,5}\.\d{1,2}', row['tag_name']) or row['prerelease']:
+                  raise ValueError('Invalid tag')
+              return tuple(map(int, row['tag_name'][1:].split('.')))
+
+          def draft():
+              d = release(target)
+              if not d['draft'] or d['id'] != target or version(d) <= version(base):
+                  raise ValueError('Expected a newer unpublished draft')
+              return d
+
+          target = int(os.environ['DRAFT'])
+          base = release('latest')
+          if base['id'] != int(os.environ['BASE']) or base['draft']:
+              raise ValueError('Stable base changed')
+          tag = draft()['tag_name']
+          files = json.loads(os.environ['RESOURCES'])
+          allowed = {'DramaDesk-assets.zip', 'DramaDesk-video.zip', 'DramaDesk-director.zip', 'skill-rules-v1.txt'}
+          if not files or not isinstance(files, dict) or not set(files) <= allowed:
+              raise ValueError('Unexpected resource')
+          for name, (size, sha) in files.items():
+              if type(size) is not int or not 0 < size < 2**31 or not re.fullmatch('sha256:[a-f0-9]{64}', sha):
+                  raise ValueError('Invalid digest or size')
+              def verified(row):
+                  matches = [a for a in row['assets'] if a['name'] == name]
+                  if not matches:
+                      return None
+                  item, = matches
+                  if item['size'] != size or item['digest'] != sha or item['state'] != 'uploaded':
+                      raise ValueError('Conflicting attachment')
+                  return item
+              item = verified(base)
+              if not item:
+                  raise ValueError('Base attachment missing')
+              if verified(draft()):
+                  continue
+              path = Path(name)
+              with path.open('xb') as out:
+                  subprocess.run(['gh', 'api', f"repos/{repo}/releases/assets/{int(item['id'])}",
+                                  '-H', 'Accept: application/octet-stream'], stdout=out, check=True)
+              with path.open('rb') as data:
+                  if path.stat().st_size != size or 'sha256:' + hashlib.file_digest(data, 'sha256').hexdigest() != sha:
+                      raise ValueError('Source mismatch')
+              current = draft()
+              if current['tag_name'] != tag or verified(current):
+                  raise ValueError('Draft changed')
+              conn = http.client.HTTPSConnection('uploads.github.com', timeout=240)
+              with path.open('rb') as data:
+                  conn.request('POST', f'/repos/{repo}/releases/{target}/assets?name={name}', data, {
+                      'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Content-Length': str(size),
+                      'Content-Type': 'application/octet-stream', 'User-Agent': 'DramaDesk-Release'})
+                  if conn.getresponse().status != 201:
+                      raise ValueError('Copy failed')
+              conn.close()
+              if not verified(draft()):
+                  raise ValueError('No receipt')
+              print('Verified', name, size)
